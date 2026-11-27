@@ -1,11 +1,12 @@
 #include "proclaunch.h"
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+
 #ifdef _WIN32
-  #include <windows.h>
+#include <windows.h>
 #else
-  #include <time.h>
+#include <time.h>
 #endif
 
 static void sleep_ms(int ms) {
@@ -18,56 +19,68 @@ static void sleep_ms(int ms) {
 }
 
 static int failures = 0;
+
 #define CHECK(cond, name) do { \
     printf("[%s] %s\n", (cond) ? " OK " : "FAIL", name); \
-    if (!(cond)) failures++; } while (0)
+    if (!(cond)) failures++; \
+} while (0)
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
+
     if (argc >= 4 && strcmp(argv[1], "--child") == 0) {
         sleep_ms(atoi(argv[3]));
         return atoi(argv[2]);
+    }
+
+    if (argc >= 3 && strcmp(argv[1], "--child-echo") == 0) {
+        const char *expected = "hello \"big\" world\\";
+        return (strcmp(argv[2], expected) == 0) ? 0 : 1;
     }
 
     const char *self = argv[0];
 
     {
         const char *a[] = { self, "--child", "42", "1000", NULL };
-        pl_process p; int code = -1;
-        int ok = (pl_start(a, &p) == 0);
-        int iters = 0;
+        pl_process p;
+        int code = -1, iters = 0, r, ok;
+        ok = (pl_start(a, &p) == 0);
         if (ok) {
-            while (pl_poll(&p, &code) == 0) { sleep_ms(100); iters++; }
+            while ((r = pl_poll(&p, &code)) == 0) { sleep_ms(100); iters++; }
+            if (r < 0) ok = 0;
         }
         CHECK(ok && iters > 3 && code == 42, "test1: фон + poll, код 42");
     }
 
     {
         const char *a[] = { self, "--child", "7", "300", NULL };
-        pl_process p; int code = -1;
+        pl_process p;
+        int code = -1;
         int ok = (pl_start(a, &p) == 0) && (pl_wait(&p, &code) == 0);
         CHECK(ok && code == 7, "test2: wait, код 7");
     }
 
     {
         const char *arg = "hello \"big\" world\\";
-        const char *a[] = { self, "--child", "0", "0", arg, NULL };
-        pl_process p; int code = -1;
+        const char *a[] = { self, "--child-echo", arg, NULL };
+        pl_process p;
+        int code = -1;
         int ok = (pl_start(a, &p) == 0) && (pl_wait(&p, &code) == 0);
-        CHECK(ok && code == 0, "test3: аргумент с пробелами/кавычками");
+        CHECK(ok && code == 0, "test3: аргумент с пробелами и кавычками");
     }
 
     {
         const char *a[] = { "no_such_program_12345", NULL };
         pl_process p;
-        CHECK(pl_start(a, &p) != 0, "test4: запуск несуществующей - ошибка");
+        CHECK(pl_start(a, &p) != 0, "test4: запуск несуществующей программы — ошибка");
     }
 
     {
         const char *a[] = { self, "--child", "300", "0", NULL };
-        pl_process p; int code = -1;
+        pl_process p;
+        int code = -1;
         int ok = (pl_start(a, &p) == 0) && (pl_wait(&p, &code) == 0);
 #ifdef _WIN32
         CHECK(ok && code == 300, "test5: код 300 (Windows)");
