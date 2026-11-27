@@ -6,168 +6,240 @@
 #ifdef _WIN32
 
 #include <windows.h>
+#include <ctype.h>
 
-static char *build_cmdline(const char *const argv[])
+static char *build_command_line(const char *const argv[])
 {
-    size_t cap = 256, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) return NULL;
+    size_t capacity = 1;
 
-    for (int i = 0; argv[i]; ++i) {
+    for (int i = 0; argv[i] != NULL; i++) {
+        capacity += 2 * strlen(argv[i]) + 4;
+    }
+
+    char *cmd = malloc(capacity);
+    if (!cmd) return NULL;
+
+    char *p = cmd;
+
+    for (int i = 0; argv[i] != NULL; i++) {
+        if (i > 0) *p++ = ' ';
+
         const char *s = argv[i];
 
-        if (i) {
-            if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-            buf[len++] = ' ';
-        }
+        *p++ = '"';
 
-        int need_quotes = (*s == '\0');
-        for (const char *p = s; *p; ++p)
-            if (*p == ' ' || *p == '\t' || *p == '"') { need_quotes = 1; break; }
+        while (*s) {
+            size_t slashes = 0;
 
-        if (need_quotes) {
-            if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-            buf[len++] = '"';
-        }
+            while (*s == '\\') {
+                slashes++;
+                s++;
+            }
 
-        size_t bs = 0;
-        for (const char *p = s; *p; ++p) {
-            if (*p == '\\') { bs++; continue; }
-            if (*p == '"') {
-                size_t need = bs * 2 + 2;
-                while (len + need >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-                for (size_t k = 0; k < bs * 2 + 1; ++k) buf[len++] = '\\';
-                buf[len++] = '"';
-                bs = 0;
-            } else {
-                if (len + bs + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-                while (bs--) buf[len++] = '\\';
-                buf[len++] = *p;
-                bs = 0;
+            if (*s == '"') {
+                for (size_t j = 0; j < slashes * 2 + 1; j++)
+                    *p++ = '\\';
+
+                *p++ = *s++;
+            }
+            else if (*s == '\0') {
+                for (size_t j = 0; j < slashes * 2; j++)
+                    *p++ = '\\';
+            }
+            else {
+                for (size_t j = 0; j < slashes; j++)
+                    *p++ = '\\';
+
+                *p++ = *s++;
             }
         }
 
-        if (need_quotes) {
-            size_t need = bs * 2 + 1;
-            while (len + need >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-            for (size_t k = 0; k < bs * 2; ++k) buf[len++] = '\\';
-            buf[len++] = '"';
-        } else {
-            if (len + bs >= cap) { while (len + bs >= cap) cap *= 2; buf = realloc(buf, cap); if (!buf) return NULL; }
-            while (bs--) buf[len++] = '\\';
-        }
+        *p++ = '"';
     }
 
-    if (len + 1 >= cap) { cap = len + 1; buf = realloc(buf, cap); if (!buf) return NULL; }
-    buf[len] = '\0';
-    return buf;
+    *p = '\0';
+
+    return cmd;
 }
 
 int pl_start(const char *const argv[], pl_process *proc)
 {
-    char *cmd = build_cmdline(argv);
+    if (!argv || !argv[0] || !proc)
+        return -1;
+
+    char *cmd = build_command_line(argv);
     if (!cmd) return -1;
 
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
 
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        free(cmd);
-        return -1;
-    }
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+
+    si.cb = sizeof(si);
+
+    BOOL result = CreateProcessA(
+        NULL,
+        cmd,
+        NULL,
+        NULL,
+        FALSE,
+        0,
+        NULL,
+        NULL,
+        &si,
+        &pi
+    );
+
     free(cmd);
 
+    if (!result)
+        return -1;
+
     CloseHandle(pi.hThread);
+
     proc->handle = (intptr_t)pi.hProcess;
     proc->pid = (long)pi.dwProcessId;
+
     return 0;
+}
+
+static int finish_process(
+    pl_process *proc,
+    int *exit_code,
+    DWORD timeout
+)
+{
+    if (!proc || !exit_code || proc->handle == -1)
+        return -1;
+
+    HANDLE h = (HANDLE)proc->handle;
+
+    DWORD result = WaitForSingleObject(h, timeout);
+
+    if (result == WAIT_TIMEOUT)
+        return 0;
+
+    if (result != WAIT_OBJECT_0)
+        return -1;
+
+    DWORD code;
+
+    if (!GetExitCodeProcess(h, &code)) {
+        CloseHandle(h);
+        proc->handle = -1;
+        return -1;
+    }
+
+    *exit_code = (int)code;
+
+    CloseHandle(h);
+    proc->handle = -1;
+
+    return 1;
 }
 
 int pl_wait(pl_process *proc, int *exit_code)
 {
-    HANDLE h = (HANDLE)proc->handle;
-    if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0) return -1;
+    int result = finish_process(
+        proc, exit_code, INFINITE
+    );
 
-    DWORD code;
-    if (!GetExitCodeProcess(h, &code)) return -1;
-
-    CloseHandle(h);
-    proc->handle = 0;
-
-    if (exit_code) *exit_code = (int)code;
-    return 0;
+    return result == 1 ? 0 : -1;
 }
 
 int pl_poll(pl_process *proc, int *exit_code)
 {
-    HANDLE h = (HANDLE)proc->handle;
-    DWORD r = WaitForSingleObject(h, 0);
-
-    if (r == WAIT_TIMEOUT) return 0;
-    if (r != WAIT_OBJECT_0) return -1;
-
-    DWORD code;
-    if (!GetExitCodeProcess(h, &code)) return -1;
-
-    CloseHandle(h);
-    proc->handle = 0;
-
-    if (exit_code) *exit_code = (int)code;
-    return 1;
+    return finish_process(proc, exit_code, 0);
 }
 
 #else
 
-#include <unistd.h>
-#include <sys/wait.h>
 #include <spawn.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <errno.h>
 
 extern char **environ;
 
+static int decode_status(int status)
+{
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+
+    return -1;
+}
+
 int pl_start(const char *const argv[], pl_process *proc)
 {
+    if (!argv || !argv[0] || !proc)
+        return -1;
+
     pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0], NULL, NULL, (char *const *)argv, environ);
-    if (rc != 0) return -1;
+
+    int result = posix_spawnp(
+        &pid,
+        argv[0],
+        NULL,
+        NULL,
+        (char *const *)argv,
+        environ
+    );
+
+    if (result != 0)
+        return -1;
 
     proc->pid = (long)pid;
-    proc->handle = 0;
+    proc->handle = -1;
+
     return 0;
+}
+
+static int finish_process(
+    pl_process *proc,
+    int *exit_code,
+    int options
+)
+{
+    if (!proc || !exit_code || proc->pid <= 0)
+        return -1;
+
+    int status;
+    pid_t result;
+
+    do {
+        result = waitpid(
+            (pid_t)proc->pid,
+            &status,
+            options
+        );
+    } while (result == -1 && errno == EINTR);
+
+    if (result == 0)
+        return 0;
+
+    if (result == -1)
+        return -1;
+
+    *exit_code = decode_status(status);
+    proc->pid = -1;
+
+    return *exit_code >= 0 ? 1 : -1;
 }
 
 int pl_wait(pl_process *proc, int *exit_code)
 {
-    int st;
-    pid_t r;
-    do {
-        r = waitpid((pid_t)proc->pid, &st, 0);
-    } while (r < 0 && errno == EINTR);
-    if (r < 0) return -1;
+    int result = finish_process(proc, exit_code, 0);
 
-    if (WIFEXITED(st))        *exit_code = WEXITSTATUS(st);
-    else if (WIFSIGNALED(st)) *exit_code = 128 + WTERMSIG(st);
-    else                      *exit_code = -1;
-
-    proc->pid = 0;
-    return 0;
+    return result == 1 ? 0 : -1;
 }
 
 int pl_poll(pl_process *proc, int *exit_code)
 {
-    int st;
-    pid_t r = waitpid((pid_t)proc->pid, &st, WNOHANG);
-    if (r < 0) return -1;
-    if (r == 0) return 0;
-
-    if (WIFEXITED(st))        *exit_code = WEXITSTATUS(st);
-    else if (WIFSIGNALED(st)) *exit_code = 128 + WTERMSIG(st);
-    else                      *exit_code = -1;
-
-    proc->pid = 0;
-    return 1;
+    return finish_process(proc, exit_code, WNOHANG);
 }
 
 #endif

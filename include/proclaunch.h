@@ -9,7 +9,7 @@ extern "C" {
 
 typedef struct {
     intptr_t handle;
-    long     pid;
+    long pid;
 } pl_process;
 
 int pl_start(const char *const argv[], pl_process *proc);
